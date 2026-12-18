@@ -115,6 +115,8 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_PUBLISHABLE_KEY = os.environ.get(
     "SUPABASE_PUBLISHABLE_KEY", ""
 ).strip()
+SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY", "").strip()
+ADMIN_USER_ID = os.environ.get("ADMIN_USER_ID", "").strip()
 
 AI_NAME = "A.M."
 CREATOR_NAME = "Aabel Mathew"
@@ -1195,6 +1197,26 @@ button:disabled { opacity: .5; cursor: wait; }
     <p class="subtle" style="margin-top:22px">Available voices depend on your browser and device.</p>
 
     <hr>
+    <h2>Send feedback</h2>
+    <p class="subtle">Help us improve A.M.</p>
+    <form id="feedbackForm">
+        <label for="feedbackRating">Your rating</label>
+        <select id="feedbackRating" required>
+            <option value="5">5 - Excellent</option>
+            <option value="4">4 - Very good</option>
+            <option value="3">3 - Good</option>
+            <option value="2">2 - Needs improvement</option>
+            <option value="1">1 - Poor</option>
+        </select>
+        <label for="feedbackMessage">Your feedback</label>
+        <textarea id="feedbackMessage" minlength="3" maxlength="2000"
+            required placeholder="Tell us what you think..."
+            style="width:100%;min-height:100px;margin:10px 0;padding:12px;border-radius:10px;"></textarea>
+        <button class="action-button primary" type="submit">Send feedback</button>
+        <p class="subtle" id="feedbackStatus" aria-live="polite"></p>
+    </form>
+
+    <hr>
     <h2>Account</h2>
     <p class="subtle" id="signedInEmail"></p>
     <button class="action-button" id="logoutButton">Sign out</button>
@@ -2267,6 +2289,43 @@ $("settingsButton").addEventListener("click", openSettings);
 $("voiceSettingsButton").addEventListener("click", openSettings);
 $("closeSettingsButton").addEventListener("click", closeSettings);
 
+$("feedbackForm").addEventListener("submit", async event => {
+    event.preventDefault();
+
+    const status = $("feedbackStatus");
+    const message = $("feedbackMessage").value.trim();
+    const rating = Number($("feedbackRating").value);
+
+    if (!currentSession?.access_token) {
+        status.textContent = "Please sign in first.";
+        return;
+    }
+
+    status.textContent = "Sending feedback...";
+
+    try {
+        const response = await fetch("/api/feedback", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Authorization": `Bearer ${currentSession.access_token}`
+            },
+            body: JSON.stringify({ rating, message })
+        });
+
+        const result = await response.json();
+
+        if (!response.ok) {
+            throw new Error(result.error || "Unable to send feedback.");
+        }
+
+        $("feedbackForm").reset();
+        status.textContent = "Thank you! Your feedback was submitted.";
+    } catch (error) {
+        status.textContent = error.message || "Unable to send feedback.";
+    }
+});
+
 
 // --------------------------------------------------
 // VOICE CONVERSATION
@@ -2949,6 +3008,240 @@ def home():
     )
 
     return render_template_string(page)
+
+
+
+# --------------------------------------------------
+# FEEDBACK API
+# --------------------------------------------------
+
+@app.route("/api/feedback", methods=["POST"])
+def submit_feedback():
+    user, auth_error = get_authenticated_user()
+    if auth_error:
+        message, status = auth_error
+        return jsonify({"error": message}), status
+
+    if not SUPABASE_SECRET_KEY:
+        return jsonify({"error": "Feedback service is not configured."}), 503
+
+    data = request.get_json(silent=True) or {}
+    message = str(data.get("message", "")).strip()
+    rating = data.get("rating")
+
+    if isinstance(rating, bool) or not isinstance(rating, int) or not 1 <= rating <= 5:
+        return jsonify({"error": "Choose a rating from 1 to 5."}), 400
+
+    if not 3 <= len(message) <= 2000:
+        return jsonify({"error": "Feedback must be between 3 and 2000 characters."}), 400
+
+    headers = {
+        "apikey": SUPABASE_SECRET_KEY,
+        "Authorization": f"Bearer {SUPABASE_SECRET_KEY}",
+        "Content-Type": "application/json",
+        "Prefer": "return=minimal"
+    }
+
+    try:
+        response = requests.post(
+            f"{SUPABASE_URL}/rest/v1/feedback",
+            headers=headers,
+            json={
+                "user_id": user["id"],
+                "rating": rating,
+                "message": message
+            },
+            timeout=15
+        )
+        if not response.ok:
+            app.logger.error("Feedback database error: %s", response.status_code)
+            return jsonify({"error": "Could not save feedback. Please try again."}), 502
+
+        return jsonify({"success": True}), 201
+
+    except requests.RequestException:
+        app.logger.exception("Feedback submission failed.")
+        return jsonify({"error": "Feedback service is temporarily unavailable."}), 502
+
+
+# --------------------------------------------------
+# PRIVATE ADMIN DASHBOARD API
+# --------------------------------------------------
+
+@app.route("/api/admin/stats", methods=["GET"])
+def admin_stats():
+    user, auth_error = get_authenticated_user()
+    if auth_error:
+        message, status = auth_error
+        return jsonify({"error": message}), status
+
+    if not ADMIN_USER_ID or user.get("id") != ADMIN_USER_ID:
+        return jsonify({"error": "Access denied."}), 403
+
+    if not SUPABASE_SECRET_KEY:
+        return jsonify({"error": "Admin service is not configured."}), 503
+
+    headers = {
+        "apikey": SUPABASE_SECRET_KEY,
+        "Authorization": f"Bearer {SUPABASE_SECRET_KEY}"
+    }
+
+    try:
+        total_users = 0
+        page_number = 1
+
+        while True:
+            response = requests.get(
+                f"{SUPABASE_URL}/auth/v1/admin/users",
+                headers=headers,
+                params={"page": page_number, "per_page": 1000},
+                timeout=20
+            )
+            response.raise_for_status()
+            batch = response.json().get("users", [])
+            total_users += len(batch)
+
+            if len(batch) < 1000:
+                break
+
+            page_number += 1
+
+        feedback_response = requests.get(
+            f"{SUPABASE_URL}/rest/v1/feedback",
+            headers=headers,
+            params={
+                "select": "id,rating,message,created_at",
+                "order": "created_at.desc",
+                "limit": "100"
+            },
+            timeout=20
+        )
+        feedback_response.raise_for_status()
+
+        # Never return user IDs or email addresses.
+        return jsonify({
+            "registered_users": total_users,
+            "feedback": feedback_response.json()
+        })
+
+    except requests.RequestException:
+        app.logger.exception("Admin dashboard data request failed.")
+        return jsonify({"error": "Unable to load dashboard data."}), 502
+
+
+# --------------------------------------------------
+# PRIVATE ADMIN DASHBOARD PAGE
+# --------------------------------------------------
+
+@app.route("/admin")
+def admin_dashboard():
+    page = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A.M. - Admin Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101827;color:#f1f5f9;font-family:Arial,sans-serif;padding:28px}
+main{max-width:950px;margin:auto}
+h1{margin-bottom:8px}
+.muted{color:#9caec2}
+.card{background:#1b293d;border:1px solid #34445b;border-radius:14px;padding:20px;margin:18px 0}
+.number{font-size:42px;font-weight:bold;margin-top:12px}
+.feedback{border-top:1px solid #34445b;padding:16px 0}
+.rating{color:#fbbf24}
+.message{white-space:pre-wrap;overflow-wrap:anywhere}
+button{padding:11px 17px;border:0;border-radius:8px;background:#5278ed;color:white;cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+<h1>A.M. Admin Dashboard</h1>
+<p class="muted">Private administration · User and feedback overview</p>
+<div id="status" class="card">Checking administrator access...</div>
+<div id="dashboard" hidden>
+<div class="card">
+<div class="muted">Total registered users</div>
+<div class="number" id="userCount">—</div>
+</div>
+<div class="card">
+<h2>Latest feedback</h2>
+<div id="feedbackList">Loading...</div>
+</div>
+<button onclick="location.href='/'">Back to A.M.</button>
+</div>
+</main>
+<script>
+const client = window.supabase.createClient(
+    __SUPABASE_URL__,
+    __SUPABASE_KEY__
+);
+
+async function loadDashboard() {
+    const status = document.getElementById("status");
+    try {
+        const {data, error} = await client.auth.getSession();
+        if (error || !data.session) {
+            status.textContent = "Please sign in to A.M. first, then open /admin.";
+            return;
+        }
+
+        const response = await fetch("/api/admin/stats", {
+            headers: {
+                "Authorization": "Bearer " + data.session.access_token
+            }
+        });
+
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Access denied.");
+
+        document.getElementById("userCount").textContent =
+            result.registered_users;
+
+        const list = document.getElementById("feedbackList");
+        list.replaceChildren();
+
+        if (!result.feedback.length) {
+            list.textContent = "No feedback received yet.";
+        } else {
+            result.feedback.forEach(item => {
+                const block = document.createElement("div");
+                block.className = "feedback";
+
+                const rating = document.createElement("div");
+                rating.className = "rating";
+                rating.textContent = "Rating: " + item.rating + "/5";
+
+                const message = document.createElement("p");
+                message.className = "message";
+                message.textContent = item.message;
+
+                const date = document.createElement("small");
+                date.className = "muted";
+                date.textContent = new Date(item.created_at).toLocaleString();
+
+                block.append(rating, message, date);
+                list.append(block);
+            });
+        }
+
+        status.textContent = "Administrator access verified.";
+        document.getElementById("dashboard").hidden = false;
+
+    } catch (error) {
+        status.textContent = error.message;
+    }
+}
+loadDashboard();
+</script>
+</body>
+</html>"""
+
+    page = page.replace("__SUPABASE_URL__", json.dumps(SUPABASE_URL))
+    page = page.replace("__SUPABASE_KEY__", json.dumps(SUPABASE_PUBLISHABLE_KEY))
+    return page
 
 
 # --------------------------------------------------
